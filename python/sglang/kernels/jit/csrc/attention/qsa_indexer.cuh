@@ -217,18 +217,15 @@ struct QsaIndexQPrepParams {
  * head, zero-fill of padded heads, raw token-K store and RoPE-position store.
  * One CTA (4 warps) per token; one warp per query head.
  */
-template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
-__global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPrepParams __grid_constant__ params) {
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void
+qsa_index_q_prep_token(const QsaIndexQPrepParams& params, const uint32_t token, T (*smem_rows)[kHeadDim]) {
   using namespace device;
   constexpr int kPerLane = kHeadDim / kWarpThreads;
   using vec_t = AlignedVector<T, kPerLane>;
   using out_vec_t = AlignedVector<TOut, kPerLane>;
-  const uint32_t token = blockIdx.x;
   const uint32_t warp = threadIdx.x / kWarpThreads;
   const uint32_t lane = threadIdx.x % kWarpThreads;
-  __shared__ T smem_rows[4][kHeadDim];
-
-  device::PDLWaitPrimary<kUsePDL>();
 
   const int64_t qk_row = static_cast<int64_t>(token) * (params.num_q_heads + 1) * kHeadDim;
   const int64_t loc = params.cache_loc[token];
@@ -266,7 +263,13 @@ __global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPr
   if (warp == 1 && lane < 3) {
     params.rope_position_buffer[loc * 3 + lane] = pos[lane];
   }
+}
 
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__ __launch_bounds__(128) void qsa_index_q_prep_kernel(const QsaIndexQPrepParams __grid_constant__ params) {
+  __shared__ T smem_rows[4][kHeadDim];
+  device::PDLWaitPrimary<kUsePDL>();
+  qsa_index_q_prep_token<T, TOut, kHeadDim, kIsNeox>(params, blockIdx.x, smem_rows);
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -290,24 +293,49 @@ struct QsaIndexKCompressParams {
  * MRoPE at the group-start position, store into the compressed cache.
  * One warp per group.
  */
-template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
-__global__
-__launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressParams __grid_constant__ params) {
+/**
+ * \brief Index of the token of this launch's q-prep that stores the raw K of
+ * state slot `loc`, or -1. `fresh` is null when no q-prep shares the launch.
+ * Several (padding) tokens may share a slot; the last one wins, as one of
+ * them would in a separate q-prep launch.
+ */
+SGL_DEVICE int32_t qsa_fresh_token(const QsaIndexQPrepParams* fresh, const int32_t num_tokens, const int64_t loc) {
+  using namespace device;
+  if (fresh == nullptr) {
+    return -1;
+  }
+  const uint32_t lane = threadIdx.x % kWarpThreads;
+  int32_t found = -1;
+  for (int32_t t = static_cast<int32_t>(lane); t < num_tokens; t += kWarpThreads) {
+    if (fresh->cache_loc[t] == loc) {
+      found = t;
+    }
+  }
+  return warp::reduce_max(found);
+}
+
+/**
+ * \brief One compression group (one warp). With `fresh`, a member slot that a
+ * token of the same launch's q-prep stores is read from that token's qk row
+ * and RoPE positions instead of the ring, so the group sees the values the
+ * q-prep writes, exactly as a compression launched after the q-prep would.
+ */
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox>
+SGL_DEVICE void qsa_index_k_compress_group(
+    const QsaIndexKCompressParams& params,
+    const uint32_t group,
+    T (*smem_rows)[kHeadDim],
+    const QsaIndexQPrepParams* fresh,
+    const int32_t num_fresh_tokens) {
   using namespace device;
   constexpr int kPerLane = kHeadDim / kWarpThreads;
   using vec_t = AlignedVector<T, kPerLane>;
   const uint32_t warp = threadIdx.x / kWarpThreads;
   const uint32_t lane = threadIdx.x % kWarpThreads;
-  const uint32_t group = blockIdx.x * 4 + warp;
-  if (group >= static_cast<uint32_t>(params.num_groups)) {
-    return;
-  }
-  __shared__ T smem_rows[4][kHeadDim];
-
-  device::PDLWaitPrimary<kUsePDL>();
 
   const int32_t* locs = params.group_locs + group * params.compress_ratio;
   const int32_t loc0 = locs[0];
+  const int64_t fresh_row = fresh == nullptr ? 0 : static_cast<int64_t>(fresh->num_q_heads + 1) * kHeadDim;
 
   // fp32 mean over the group, rounded to the storage dtype exactly like
   // average_pool_qsa_keys (float().mean(dim=1).to(dtype)).
@@ -315,10 +343,11 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
   {
     float acc[kPerLane];
     for (int32_t r = 0; r < params.compress_ratio; ++r) {
+      const int32_t t = qsa_fresh_token(fresh, num_fresh_tokens, locs[r]);
+      const T* src = t >= 0 ? static_cast<const T*>(fresh->qk) + t * fresh_row + fresh->num_q_heads * kHeadDim
+                            : static_cast<const T*>(params.key_state_buffer) + static_cast<int64_t>(locs[r]) * kHeadDim;
       vec_t v;
-      v.load(
-          static_cast<const T*>(params.key_state_buffer) + static_cast<int64_t>(locs[r]) * kHeadDim,
-          lane);  // offset is in vector units
+      v.load(src, lane);  // offset is in vector units
 #pragma unroll
       for (int i = 0; i < kPerLane; ++i) {
         const float f = static_cast<float>(v[i]);
@@ -356,16 +385,62 @@ __launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressP
   }
 
   int64_t pos[3];
+  const int32_t t0 = qsa_fresh_token(fresh, num_fresh_tokens, loc0);
 #pragma unroll
   for (int a = 0; a < 3; ++a) {
-    pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+    if (t0 >= 0) {
+      // The coordinates the q-prep stores for that token (axis a, or 0 for 1-axis positions).
+      const int64_t ax = a < fresh->num_axes ? a : 0;
+      pos[a] = fresh->positions[ax * fresh->positions_stride + t0];
+    } else {
+      pos[a] = params.rope_position_buffer[static_cast<int64_t>(loc0) * 3 + a];
+    }
   }
 
   TOut* out_row =
       static_cast<TOut*>(params.compressed_k_buffer) + static_cast<int64_t>(params.write_locs[group]) * kHeadDim;
   qsa_mrope_apply<T, TOut, kHeadDim, kIsNeox>(
       smem_rows[warp], out_row, params.cos_sin_cache, params.axis_map, pos, params.rotary_dim);
+}
 
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__
+__launch_bounds__(128) void qsa_index_k_compress_kernel(const QsaIndexKCompressParams __grid_constant__ params) {
+  const uint32_t group = blockIdx.x * 4 + threadIdx.x / device::kWarpThreads;
+  if (group >= static_cast<uint32_t>(params.num_groups)) {
+    return;
+  }
+  __shared__ T smem_rows[4][kHeadDim];
+  device::PDLWaitPrimary<kUsePDL>();
+  qsa_index_k_compress_group<T, TOut, kHeadDim, kIsNeox>(params, group, smem_rows, nullptr, 0);
+  device::PDLTriggerSecondary<kUsePDL>();
+}
+
+/**
+ * \brief q-prep and group compression in one launch: CTAs [0, tokens) run
+ * `qsa_index_q_prep_kernel`'s per-token work, the rest compress four groups
+ * each. Groups read the raw K of slots this launch stores from the qk rows
+ * (`qsa_index_k_compress_group`), so no CTA waits for another.
+ */
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+__global__ __launch_bounds__(128) void qsa_index_q_prep_k_compress_kernel(
+    const QsaIndexQPrepParams __grid_constant__ prep,
+    const QsaIndexKCompressParams __grid_constant__ compress,
+    const int32_t num_tokens) {
+  __shared__ T smem_rows[4][kHeadDim];
+  const uint32_t block = blockIdx.x;
+  if (block < static_cast<uint32_t>(num_tokens)) {
+    device::PDLWaitPrimary<kUsePDL>();
+    qsa_index_q_prep_token<T, TOut, kHeadDim, kIsNeox>(prep, block, smem_rows);
+    device::PDLTriggerSecondary<kUsePDL>();
+    return;
+  }
+  const uint32_t group = (block - num_tokens) * 4 + threadIdx.x / device::kWarpThreads;
+  if (group >= static_cast<uint32_t>(compress.num_groups)) {
+    return;
+  }
+  device::PDLWaitPrimary<kUsePDL>();
+  qsa_index_k_compress_group<T, TOut, kHeadDim, kIsNeox>(compress, group, smem_rows, &prep, num_tokens);
   device::PDLTriggerSecondary<kUsePDL>();
 }
 
@@ -499,6 +574,110 @@ void qsa_index_k_compress(
   };
   LaunchKernel(static_cast<uint32_t>(div_ceil(num_groups, 4)), 128, device.unwrap())
       .enable_pdl(kUsePDL)(qsa_index_k_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>, params);
+}
+
+/**
+ * \brief Validate inputs and launch `qsa_index_q_prep_k_compress_kernel`: the
+ * `qsa_index_q_prep` and `qsa_index_k_compress` launches as one. Both share the
+ * raw-K state ring and RoPE-position buffer; arguments mean the same as there.
+ */
+template <typename T, typename TOut, int kHeadDim, bool kIsNeox, bool kUsePDL>
+void qsa_index_q_prep_k_compress(
+    tvm::ffi::TensorView qk,
+    tvm::ffi::TensorView q_out,
+    tvm::ffi::TensorView q_weight,
+    tvm::ffi::TensorView cos_sin_cache,
+    tvm::ffi::TensorView axis_map,
+    tvm::ffi::TensorView positions,
+    int64_t num_axes,
+    tvm::ffi::TensorView cache_loc,
+    tvm::ffi::TensorView key_state_buffer,
+    tvm::ffi::TensorView rope_position_buffer,
+    int64_t num_q_heads,
+    int64_t rotary_dim,
+    float q_eps,
+    tvm::ffi::TensorView group_locs,
+    tvm::ffi::TensorView k_weight,
+    tvm::ffi::TensorView write_locs,
+    tvm::ffi::TensorView compressed_k_buffer,
+    int64_t compress_ratio,
+    float k_eps) {
+  using namespace host;
+  auto tokens = SymbolicSize{"tokens"};
+  auto device = SymbolicDevice{};
+  device.set_options<kDLGPU>();
+  constexpr int64_t D = kHeadDim;
+
+  TensorMatcher({tokens, (num_q_heads + 1) * D}).with_dtype<T>().with_device(device).verify(qk);
+  auto heads_padded = SymbolicSize{"heads_padded"};
+  TensorMatcher({tokens, heads_padded, D}).with_dtype<TOut>().with_device(device).verify(q_out);
+  TensorMatcher({D}).with_dtype<T>().with_device(device).verify(q_weight);
+  TensorMatcher({D}).with_dtype<T>().with_device(device).verify(k_weight);
+  auto cache_rows = SymbolicSize{"cos_sin_cache_rows"};
+  TensorMatcher({cache_rows, rotary_dim}).with_dtype<fp32_t>().with_device(device).verify(cos_sin_cache);
+  TensorMatcher({rotary_dim / 2}).with_dtype<int32_t>().with_device(device).verify(axis_map);
+  TensorMatcher({num_axes, tokens}).with_dtype<int64_t>().with_device(device).with_strides({-1, 1}).verify(positions);
+  TensorMatcher({tokens}).with_dtype<int64_t>().with_device(device).verify(cache_loc);
+  auto slots = SymbolicSize{"state_slots"};
+  TensorMatcher({slots, D}).with_dtype<T>().with_device(device).verify(key_state_buffer);
+  TensorMatcher({slots, 3}).with_dtype<int64_t>().with_device(device).verify(rope_position_buffer);
+  auto groups = SymbolicSize{"groups"};
+  TensorMatcher({groups, compress_ratio}).with_dtype<int32_t>().with_device(device).verify(group_locs);
+  TensorMatcher({groups}).with_dtype<int32_t>().with_device(device).verify(write_locs);
+  auto compressed_slots = SymbolicSize{"compressed_slots"};
+  TensorMatcher({compressed_slots, D}).with_dtype<TOut>().with_device(device).verify(compressed_k_buffer);
+
+  const int64_t num_tokens = tokens.unwrap();
+  const int64_t q_heads_padded = heads_padded.unwrap();
+  const int64_t num_groups = groups.unwrap();
+  CHECK_HOST(num_tokens > 0) << "qsa_index_q_prep_k_compress: no tokens";
+  CHECK_HOST(num_groups > 0) << "qsa_index_q_prep_k_compress: no groups";
+  CHECK_HOST(num_axes == 1 || num_axes == 3)
+      << "qsa_index_q_prep_k_compress: positions must have 1 or 3 axes, got " << num_axes;
+  CHECK_HOST(q_heads_padded >= num_q_heads)
+      << "qsa_index_q_prep_k_compress: padded heads " << q_heads_padded << " < num_q_heads " << num_q_heads;
+  CHECK_HOST(rotary_dim > 0 && rotary_dim % 2 == 0 && rotary_dim <= D)
+      << "qsa_index_q_prep_k_compress: invalid rotary_dim " << rotary_dim;
+  CHECK_HOST(compress_ratio > 0 && compress_ratio <= 16)
+      << "qsa_index_q_prep_k_compress: invalid compress_ratio " << compress_ratio;
+
+  const auto prep = QsaIndexQPrepParams{
+      .qk = qk.data_ptr(),
+      .q_out = q_out.data_ptr(),
+      .weight = q_weight.data_ptr(),
+      .cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr()),
+      .axis_map = static_cast<const int32_t*>(axis_map.data_ptr()),
+      .positions = static_cast<const int64_t*>(positions.data_ptr()),
+      .cache_loc = static_cast<const int64_t*>(cache_loc.data_ptr()),
+      .key_state_buffer = key_state_buffer.data_ptr(),
+      .rope_position_buffer = static_cast<int64_t*>(rope_position_buffer.data_ptr()),
+      .positions_stride = positions.stride(0),
+      .num_axes = static_cast<int32_t>(num_axes),
+      .num_q_heads = static_cast<int32_t>(num_q_heads),
+      .q_heads_padded = static_cast<int32_t>(q_heads_padded),
+      .rotary_dim = static_cast<int32_t>(rotary_dim),
+      .eps = q_eps,
+  };
+  const auto compress = QsaIndexKCompressParams{
+      .key_state_buffer = key_state_buffer.data_ptr(),
+      .group_locs = static_cast<const int32_t*>(group_locs.data_ptr()),
+      .rope_position_buffer = static_cast<const int64_t*>(rope_position_buffer.data_ptr()),
+      .cos_sin_cache = static_cast<const float*>(cos_sin_cache.data_ptr()),
+      .axis_map = static_cast<const int32_t*>(axis_map.data_ptr()),
+      .weight = k_weight.data_ptr(),
+      .write_locs = static_cast<const int32_t*>(write_locs.data_ptr()),
+      .compressed_k_buffer = compressed_k_buffer.data_ptr(),
+      .compress_ratio = static_cast<int32_t>(compress_ratio),
+      .rotary_dim = static_cast<int32_t>(rotary_dim),
+      .num_groups = static_cast<int32_t>(num_groups),
+      .eps = k_eps,
+  };
+  LaunchKernel(static_cast<uint32_t>(num_tokens + div_ceil(num_groups, 4)), 128, device.unwrap())
+      .enable_pdl(kUsePDL)(
+          qsa_index_q_prep_k_compress_kernel<T, TOut, kHeadDim, kIsNeox, kUsePDL>,
+          prep,
+          compress,
+          static_cast<int32_t>(num_tokens));
 }
 
 }  // namespace sglang

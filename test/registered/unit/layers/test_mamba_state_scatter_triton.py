@@ -313,6 +313,41 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
                 self.assertFalse(torch.equal(results[0], before))
                 self.assertTrue(torch.equal(results[0], results[1]))
 
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA is required for this test.")
+    def test_state_scatter_index_dtypes_and_implicit_rows_match_reference(self):
+        """int64 and int32 indices, scratch rows implicit or given, land the rows the
+        reference lands: ROCm reads them uncast, other backends take the cast path."""
+        if fused_mamba_state_scatter_with_mask is None:
+            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+        torch.manual_seed(7)
+        device = torch.device("cuda")
+        layers, slots, B, D, elems = 3, 11, 5, 4, 300
+        before = torch.randn((layers, slots, elems), device=device)
+        src = torch.randn((layers, B, D, elems), device=device)
+        step = torch.randint(0, D, (B,), device=device, dtype=torch.int64)
+        step[1] = -1  # a rejected row is skipped
+        dst_idx = torch.randperm(slots, device=device)[:B]
+        rows = torch.randperm(B, device=device)
+        for dst_dtype in (torch.int64, torch.int32):
+            for step_dtype in (torch.int64, torch.int32):
+                for src_rows in (None, rows, rows.to(torch.int32)):
+                    want = before.clone()
+                    for i in range(B):
+                        if step[i] < 0:
+                            continue
+                        r = i if src_rows is None else int(src_rows[i])
+                        want[:, int(dst_idx[i])] = src[:, r, int(step[i])]
+                    got = before.clone()
+                    fused_mamba_state_scatter_with_mask(
+                        got,
+                        src,
+                        dst_idx.to(dst_dtype),
+                        step.to(step_dtype),
+                        src_rows,
+                    )
+                    self.assertFalse(torch.equal(got, before))
+                    self.assertTrue(torch.equal(got, want))
+
 
 def _make_envelope_views(device="cpu"):
     """Envelope-strided conv/temporal views, exactly as the unified state view /

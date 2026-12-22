@@ -38,8 +38,9 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
-from sglang.srt.utils import is_npu
+from sglang.srt.utils import is_hip, is_npu
 
+_is_hip = is_hip()
 _is_npu = is_npu()
 
 # Cap on the fp32 [query_rows, compressed_keys] prefill logits workspace;
@@ -178,6 +179,7 @@ class QSAIndexer(MultiPlatformOp):
         cache_loc: torch.Tensor | None = None,
         q_heads_padded: int | None = None,
         query_slice: slice | None = None,
+        compress_plan=None,
     ) -> Tuple[torch.Tensor, torch.Tensor, bool]:
         q_width = self.index_n_heads * self.index_head_dim
         if query_slice is not None and isinstance(
@@ -209,6 +211,11 @@ class QSAIndexer(MultiPlatformOp):
                 )
 
                 key_state_buffer = pool.get_qsa_key_state_buffer(self.layer_id)
+                fold_compress = (
+                    compress_plan is not None
+                    and key_state_buffer.dtype == qk.dtype
+                    and compress_plan.weight.dtype == qk.dtype
+                )
                 q = qsa_index_q_norm_rope_store(
                     qk,
                     positions.long(),
@@ -224,7 +231,12 @@ class QSAIndexer(MultiPlatformOp):
                     self.rotary_emb.is_neox_style,
                     q_heads_padded=q_heads_padded,
                     out_dtype=pool.qsa_compressed_dtype,
+                    compress=compress_plan if fold_compress else None,
                 )
+                if compress_plan is not None and not fold_compress:
+                    self._fused_compress_store(
+                        pool, compress_plan.group_locs, compress_plan.write_locs
+                    )
                 return q, token_k, True
             q_raw = qk[:, :q_width]
 
@@ -273,6 +285,38 @@ class QSAIndexer(MultiPlatformOp):
             compressed_keys.reshape(-1, self.index_head_dim)
         ).reshape(-1, self.index_kv_heads, self.index_head_dim)
         return self.apply_rope(block_positions, normalized)
+
+    def _graph_compress_plan(self, metadata):
+        """The CUDA-graph decode compression as a plan that ``project_qk`` folds
+        into its fused q-prep launch (and otherwise runs right after it), or
+        None to compress in ``update_key_state_and_compress``. ROCm only."""
+        if (
+            not _is_hip
+            or metadata is None
+            or not metadata.is_cuda_graph
+            or metadata.graph_write_locs is None
+            or metadata.graph_ring_group_locs is None
+            or metadata.graph_write_locs.numel() == 0
+            or metadata.graph_write_locs.dtype != torch.int32
+            or metadata.graph_ring_group_locs.dtype != torch.int32
+        ):
+            return None
+        pool = metadata.token_to_kv_pool
+        if pool is None or not self._use_fused_compress(pool):
+            return None
+        compressed_buffer = pool.get_qsa_compressed_k_buffer(self.layer_id)
+        if compressed_buffer.dtype != pool.qsa_compressed_dtype:
+            return None
+        from sglang.kernels.ops.attention.qsa_indexer import QsaIndexCompressPlan
+
+        return QsaIndexCompressPlan(
+            group_locs=metadata.graph_ring_group_locs,
+            weight=self.k_layernorm.weight.data,
+            write_locs=metadata.graph_write_locs,
+            compressed_k_buffer=compressed_buffer.view(compressed_buffer.shape[0], -1),
+            compress_ratio=self.compress_ratio,
+            eps=self.k_layernorm.variance_epsilon,
+        )
 
     def _use_fused_compress(self, pool) -> bool:
         return getattr(
@@ -362,8 +406,10 @@ class QSAIndexer(MultiPlatformOp):
         metadata,
         state_slots: torch.Tensor | None = None,
         state_stored: bool = False,
+        compressed: bool = False,
     ) -> None:
-        """Store the pending-group ring and compress each completed group."""
+        """Store the pending-group ring and compress each completed group;
+        ``compressed`` means a CUDA-graph forward's groups are already done."""
 
         pool = metadata.token_to_kv_pool
         is_extend = metadata.compress_member_rows is not None
@@ -400,6 +446,9 @@ class QSAIndexer(MultiPlatformOp):
                 )
 
         if metadata.is_cuda_graph:
+            if compressed:
+                # project_qk's q-prep launch already compressed the groups.
+                return
             self._compress_decode_cuda_graph(metadata)
             return
 
@@ -887,6 +936,13 @@ class QSAIndexer(MultiPlatformOp):
             )
         q_heads_padded = _qsa_decode_padded_heads(self.index_n_heads)
         layout = indexer_metadata.prefill_tp_layout
+        compress_plan = (
+            self._graph_compress_plan(indexer_metadata)
+            if layout is None and getattr(indexer_metadata, "is_cuda_graph", False)
+            else None
+        )
+        # Only CUDA-graph forwards fold the compression into the q-prep launch.
+        fold_kwargs = {} if compress_plan is None else {"compress_plan": compress_plan}
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
@@ -898,6 +954,7 @@ class QSAIndexer(MultiPlatformOp):
                 else None
             ),
             query_slice=layout.indexer_slice if layout is not None else None,
+            **fold_kwargs,
         )
         self.update_key_state_and_compress(
             token_k,
@@ -906,6 +963,7 @@ class QSAIndexer(MultiPlatformOp):
             indexer_metadata,
             state_slots=state_slots,
             state_stored=state_stored,
+            **({"compressed": True} if fold_kwargs and state_stored else {}),
         )
         if _is_npu and indexer_metadata.npu_qsa is not None:
             from sglang.srt.hardware_backend.npu.attention.qsa import select_blocks

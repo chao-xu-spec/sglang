@@ -200,4 +200,9 @@ def refresh_draft_lm_head_from_target(
     _, weight = resolve_target_embed_and_head(target_model)
     if hot_token_id is not None:
         weight = weight[hot_token_id]
-    refresh_nvfp4_draft_lm_head(head, weight)
+    if isinstance(head.quant_method, Nvfp4DraftLmHeadMethod):
+        refresh_nvfp4_draft_lm_head(head, weight)
+    else:
+        from sglang.srt.speculative.draft_lm_head_fp8 import refresh_fp8_draft_lm_head
+
+        refresh_fp8_draft_lm_head(head, weight)

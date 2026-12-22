@@ -29,6 +29,7 @@ from sglang.srt.layers.attention.qsa.fused_kv import fused_kv_prepare
 from sglang.srt.layers.attention.qsa.kernel import (
     expand_qsa_block_indices,
     qsa_sparse_attention,
+    triton_expand_qsa_block_indices_store_kv,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
@@ -1777,14 +1778,76 @@ class QwenSparseAttnBackend(AttentionBackend):
             and indices.shape[1] == self.qsa_profile.block_topk
         )
 
-    def _expand_block_indices(self, indices, metadata):
+    def _deferred_kv_store(self, k, v, layer, forward_batch, topk_indices):
+        """The new tokens' K/V store, to be done by the block-index expansion
+        launch, or None when the store must run now.
+
+        Fused only where it is a plain row copy into a contiguous
+        [slots, heads, dim] pool layer of the K/V dtype, written at
+        ``out_cache_loc``: the same pool contract as the fused-KV decode path.
+        """
+        if (
+            not self._fused_kv_pool_eligible
+            or _is_npu
+            or k is None
+            or v is None
+            or not k.is_cuda
+            or not self._uses_block_indices(topk_indices)
+        ):
+            return None
+        mode = forward_batch.forward_mode
+        if not (mode.is_decode() or self._is_speculative_paged_mode(mode)):
+            return None
+        if self._fp4_kv(layer.layer_id) is not None:
+            return None
+        loc = forward_batch.out_cache_loc
+        if not isinstance(loc, torch.Tensor) or loc.ndim != 1:
+            return None
+        return layer, loc, k, v
+
+    def _store_kv(self, pending_kv) -> None:
+        layer, loc, k, v = pending_kv
+        self.kv_layers.layer(layer.layer_id).store(layer, loc, k, v)
+
+    def _expand_block_indices(self, indices, metadata, pending_kv=None):
         if not self._uses_block_indices(indices):
+            if pending_kv is not None:
+                self._store_kv(pending_kv)
             return indices
         indexer = metadata.indexer_metadata
+        positions = indexer.decode_logical_positions
+        lengths = indexer.get_seqlens_int32()
+        if pending_kv is not None:
+            layer, loc, k, v = pending_kv
+            kv = self.token_to_kv_pool.layer_router.read(layer.layer_id)
+            expanded = None
+            if (
+                indices.is_cuda
+                and positions is not None
+                and positions.is_cuda
+                and lengths.is_cuda
+                and positions.numel() == indices.shape[0]
+                and lengths.numel() == indices.shape[0]
+            ):
+                expanded = triton_expand_qsa_block_indices_store_kv(
+                    indices,
+                    positions.contiguous(),
+                    lengths.contiguous(),
+                    self.compress_ratio,
+                    self.qsa_profile.budget,
+                    k,
+                    v,
+                    loc,
+                    kv.key(),
+                    kv.value(),
+                )
+            if expanded is not None:
+                return expanded
+            self._store_kv(pending_kv)
         return expand_qsa_block_indices(
             indices,
-            indexer.decode_logical_positions,
-            indexer.get_seqlens_int32(),
+            positions,
+            lengths,
             self.compress_ratio,
             self.qsa_profile.budget,
         )
@@ -1898,17 +1961,6 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._forward_extend_cp(
                 q, k, v, layer, forward_batch, topk_indices, save_kv_cache
             )
-        if save_kv_cache:
-            fused_output = self._try_fused_kv_attention(
-                q, k, v, layer, forward_batch, topk_indices
-            )
-            if fused_output is not None:
-                return fused_output
-            self.kv_layers.layer(layer.layer_id).store(
-                layer, forward_batch.out_cache_loc, k, v
-            )
-        q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        num_output_rows = q.shape[0]
         metadata = self.forward_metadata
         layout = None
         if self.qsa_profile is not None and metadata is not None:
@@ -1917,6 +1969,26 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layout.attention_splits
             ):
                 layout = None
+        pending_kv = None
+        if save_kv_cache:
+            fused_output = self._try_fused_kv_attention(
+                q, k, v, layer, forward_batch, topk_indices
+            )
+            if fused_output is not None:
+                return fused_output
+            if layout is None and self._is_speculative_paged_mode(
+                forward_batch.forward_mode
+            ):
+                # The paged path below stores K/V with its index expansion.
+                pending_kv = self._deferred_kv_store(
+                    k, v, layer, forward_batch, topk_indices
+                )
+            if pending_kv is None:
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, forward_batch.out_cache_loc, k, v
+                )
+        q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
+        num_output_rows = q.shape[0]
         num_valid_rows = (
             metadata.token_to_batch_idx.numel()
             if layout is not None
@@ -1934,7 +2006,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             forward_batch.forward_mode
         ):
             output = self._forward_paged_attention(
-                q, layer, forward_batch, topk_indices
+                q, layer, forward_batch, topk_indices, pending_kv=pending_kv
             )
             return self._pad_extend_output(output, num_output_rows)
         if _is_npu or not q.is_cuda:
@@ -2687,11 +2759,18 @@ class QwenSparseAttnBackend(AttentionBackend):
             )
             if fused_output is not None:
                 return fused_output
-            self.kv_layers.layer(layer.layer_id).store(
-                layer, forward_batch.out_cache_loc, k, v
+            # The paged path stores K/V with its index expansion when it can.
+            pending_kv = self._deferred_kv_store(
+                k, v, layer, forward_batch, topk_indices
             )
+            if pending_kv is None:
+                self.kv_layers.layer(layer.layer_id).store(
+                    layer, forward_batch.out_cache_loc, k, v
+                )
         q = q.reshape(-1, layer.tp_q_head_num, layer.head_dim)
-        return self._forward_paged_attention(q, layer, forward_batch, topk_indices)
+        return self._forward_paged_attention(
+            q, layer, forward_batch, topk_indices, pending_kv=pending_kv
+        )
 
     def _forward_paged_attention(
         self,
@@ -2699,6 +2778,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         layer,
         forward_batch,
         topk_indices: torch.Tensor,
+        pending_kv=None,
     ) -> torch.Tensor:
         pool = self.token_to_kv_pool
         fp4_kv = self._fp4_kv(layer.layer_id)
@@ -2727,7 +2807,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 layer.scaling,
                 metadata.npu_attention,
             ).flatten(1)
-        topk_indices = self._expand_block_indices(topk_indices, metadata)
+        topk_indices = self._expand_block_indices(
+            topk_indices, metadata, pending_kv=pending_kv
+        )
         if _is_npu or not q.is_cuda:
             slots = self._logical_to_physical(topk_indices, metadata)
             if _is_npu:

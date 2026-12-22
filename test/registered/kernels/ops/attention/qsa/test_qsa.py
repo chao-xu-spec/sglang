@@ -16,6 +16,7 @@ from sglang.srt.layers.attention.qsa.kernel import (
     qsa_sparse_attention,
     torch_expand_qsa_block_indices,
     triton_expand_qsa_block_indices,
+    triton_expand_qsa_block_indices_store_kv,
 )
 from sglang.srt.layers.attention.qsa.metadata import (
     QSAIndexerMetadata,
@@ -1493,6 +1494,104 @@ def test_qsa_triton_block_expansion_matches_torch_reference():
         TOKEN_TOPK,
     ).cpu()
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "rows,kv_heads,dtype",
+    [
+        (1, 2, torch.bfloat16),
+        (4, 2, torch.bfloat16),
+        (32, 1, torch.float16),
+        (96, 4, torch.bfloat16),
+    ],
+)
+def test_qsa_triton_block_expansion_stores_new_kv(rows, kv_heads, dtype):
+    if not torch.cuda.is_available():
+        return
+    torch.manual_seed(rows + kv_heads)
+    blocks = torch.full((rows, BLOCK_TOPK), -1, dtype=torch.int32)
+    query_positions = torch.randint(0, 3000, (rows,), dtype=torch.int64)
+    sequence_lengths = query_positions + 1
+    complete_blocks = (query_positions + 1) // COMPRESS_RATIO
+    valid_counts = torch.randint(0, BLOCK_TOPK + 1, (rows,))
+    for row in range(rows):
+        width = min(int(valid_counts[row]), int(complete_blocks[row]))
+        if width:
+            blocks[row, :width] = torch.randperm(int(complete_blocks[row]))[:width].to(
+                torch.int32
+            )
+    head_dim, slots = 256, 4096
+    k_cache = torch.randn(slots, kv_heads, head_dim, dtype=dtype, device="cuda")
+    v_cache = torch.randn_like(k_cache)
+    # K/V rows sliced out of a wider projection output, as the model passes them.
+    qkv = torch.randn(rows, 3 * kv_heads * head_dim, dtype=dtype, device="cuda")
+    new_k = qkv[:, kv_heads * head_dim : 2 * kv_heads * head_dim].view(
+        rows, kv_heads, head_dim
+    )
+    new_v = qkv[:, 2 * kv_heads * head_dim :]
+    loc = torch.randperm(slots - 1, device="cuda")[:rows] + 1
+    expected_k, expected_v = k_cache.clone(), v_cache.clone()
+    expected_k[loc] = new_k
+    expected_v[loc] = new_v.view(rows, kv_heads, head_dim)
+    expected = triton_expand_qsa_block_indices(
+        blocks.cuda(),
+        query_positions.cuda(),
+        sequence_lengths.cuda(),
+        COMPRESS_RATIO,
+        TOKEN_TOPK,
+    )
+    actual = triton_expand_qsa_block_indices_store_kv(
+        blocks.cuda(),
+        query_positions.cuda(),
+        sequence_lengths.cuda(),
+        COMPRESS_RATIO,
+        TOKEN_TOPK,
+        new_k,
+        new_v,
+        loc,
+        k_cache,
+        v_cache,
+    )
+    assert torch.equal(actual, expected)
+    assert torch.equal(k_cache, expected_k)
+    assert torch.equal(v_cache, expected_v)
+
+
+def test_qsa_triton_block_expansion_store_kv_rejects_non_copy_operands():
+    if not torch.cuda.is_available():
+        return
+    rows, kv_heads, head_dim = 2, 2, 256
+    blocks = torch.full((rows, BLOCK_TOPK), -1, dtype=torch.int32, device="cuda")
+    positions = torch.full((rows,), 10, dtype=torch.int64, device="cuda")
+    k_cache = torch.zeros(16, kv_heads, head_dim, dtype=torch.bfloat16, device="cuda")
+    v_cache = torch.zeros_like(k_cache)
+    loc = torch.tensor([3, 4], device="cuda")
+    new = torch.ones(rows, kv_heads, head_dim, dtype=torch.bfloat16, device="cuda")
+    cases = (
+        # A dtype cast is not a plain copy.
+        (new.float(), new.float(), k_cache, v_cache),
+        # Heads not adjacent within a row.
+        (new.transpose(0, 1).contiguous().transpose(0, 1), new, k_cache, v_cache),
+        # Non-contiguous cache layer.
+        (new, new, k_cache.transpose(0, 1).contiguous().transpose(0, 1), v_cache),
+    )
+    for k, v, kc, vc in cases:
+        assert (
+            triton_expand_qsa_block_indices_store_kv(
+                blocks,
+                positions,
+                positions + 1,
+                COMPRESS_RATIO,
+                TOKEN_TOPK,
+                k,
+                v,
+                loc,
+                kc,
+                vc,
+            )
+            is None
+        )
+    assert not k_cache.any() and not v_cache.any()
 
 
 def test_qsa_decode_mqa_reads_paged_cache():

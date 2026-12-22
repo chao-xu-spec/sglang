@@ -21,7 +21,7 @@ so fp8 outputs match the eager path to one e4m3 ulp.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, NamedTuple, Optional
 
 import torch
 
@@ -62,8 +62,26 @@ def _jit_qsa_indexer_module(
         cuda_wrappers=[
             ("q_prep", f"qsa_index_q_prep<{args}>"),
             ("k_compress", f"qsa_index_k_compress<{args}>"),
+            ("q_prep_k_compress", f"qsa_index_q_prep_k_compress<{args}>"),
         ],
     )
+
+
+class QsaIndexCompressPlan(NamedTuple):
+    """Group compression folded into ``qsa_index_q_norm_rope_store``'s launch.
+
+    group_locs          : CUDA int32 [groups, compress_ratio] ring slots
+    weight              : [head_dim] gemma k-norm weight, qk's dtype
+    write_locs          : CUDA int32 [groups] compressed-cache slots
+    compressed_k_buffer : CUDA [compressed_slots, head_dim] of the q output dtype
+    """
+
+    group_locs: torch.Tensor
+    weight: torch.Tensor
+    write_locs: torch.Tensor
+    compressed_k_buffer: torch.Tensor
+    compress_ratio: int
+    eps: float
 
 
 def qsa_index_q_norm_rope_store(
@@ -81,6 +99,7 @@ def qsa_index_q_norm_rope_store(
     is_neox_style: bool,
     q_heads_padded: Optional[int] = None,
     out_dtype: Optional[torch.dtype] = None,
+    compress: Optional[QsaIndexCompressPlan] = None,
 ) -> torch.Tensor:
     """
     Per-token fused index-Q prep.
@@ -105,6 +124,9 @@ def qsa_index_q_norm_rope_store(
                       (defaults to num_q_heads)
     out_dtype       : dtype of the returned Q (default qk.dtype), fp8 e4m3 when
                       the indexer cache is fp8
+    compress        : optional group compression of the same raw-K ring (see
+                      ``qsa_index_k_compress_store``) run in the same launch;
+                      its groups see the raw K this call stores
 
     Returns
     -------
@@ -122,6 +144,29 @@ def qsa_index_q_norm_rope_store(
         (num_tokens, q_heads_padded, head_dim), dtype=out_dtype, device=qk.device
     )
     module = _jit_qsa_indexer_module(qk.dtype, out_dtype, head_dim, is_neox_style)
+    if compress is not None:
+        module.q_prep_k_compress(
+            qk,
+            q_out,
+            weight,
+            cos_sin_cache,
+            axis_map,
+            positions,
+            positions.shape[0],
+            cache_loc,
+            key_state_buffer,
+            rope_position_buffer,
+            num_q_heads,
+            rotary_dim,
+            eps,
+            compress.group_locs,
+            compress.weight,
+            compress.write_locs,
+            compress.compressed_k_buffer,
+            compress.compress_ratio,
+            compress.eps,
+        )
+        return q_out
     module.q_prep(
         qk,
         q_out,

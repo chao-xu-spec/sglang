@@ -155,7 +155,8 @@ def torch_expand_qsa_block_indices(
 
 
 @triton.jit
-def _expand_qsa_block_indices_kernel(
+def _expand_qsa_block_indices_row(
+    row,
     block_indices,
     query_positions,
     sequence_lengths,
@@ -168,7 +169,6 @@ def _expand_qsa_block_indices_kernel(
     FINAL_TOPK: tl.constexpr,
     OUTPUT_BLOCK_SIZE: tl.constexpr,
 ):
-    row = tl.program_id(0)
     cols = tl.arange(0, OUTPUT_BLOCK_SIZE)
     sequence_length = tl.load(sequence_lengths + row)
 
@@ -226,6 +226,89 @@ def _expand_qsa_block_indices_kernel(
         result,
         mask=cols < FINAL_TOPK,
     )
+
+
+@triton.jit
+def _expand_qsa_block_indices_kernel(
+    block_indices,
+    query_positions,
+    sequence_lengths,
+    output,
+    block_stride: tl.constexpr,
+    output_stride: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_TOPK: tl.constexpr,
+    FINAL_TOPK: tl.constexpr,
+    OUTPUT_BLOCK_SIZE: tl.constexpr,
+):
+    _expand_qsa_block_indices_row(
+        tl.program_id(0),
+        block_indices,
+        query_positions,
+        sequence_lengths,
+        output,
+        block_stride,
+        output_stride,
+        BLOCK_TOPK,
+        COMPRESS_RATIO,
+        TOKEN_TOPK,
+        FINAL_TOPK,
+        OUTPUT_BLOCK_SIZE,
+    )
+
+
+@triton.jit
+def _expand_qsa_block_indices_store_kv_kernel(
+    block_indices,
+    query_positions,
+    sequence_lengths,
+    output,
+    new_k,
+    new_v,
+    cache_loc,
+    k_cache,
+    v_cache,
+    num_index_rows,
+    new_k_stride,
+    new_v_stride,
+    block_stride: tl.constexpr,
+    output_stride: tl.constexpr,
+    BLOCK_TOPK: tl.constexpr,
+    COMPRESS_RATIO: tl.constexpr,
+    TOKEN_TOPK: tl.constexpr,
+    FINAL_TOPK: tl.constexpr,
+    OUTPUT_BLOCK_SIZE: tl.constexpr,
+    KV_WIDTH: tl.constexpr,
+    KV_BLOCK_SIZE: tl.constexpr,
+):
+    # Programs [0, num_index_rows) expand one row of block indices each; the
+    # rest copy one new token's K and V row into the cache at its slot.
+    pid = tl.program_id(0)
+    if pid < num_index_rows:
+        _expand_qsa_block_indices_row(
+            pid,
+            block_indices,
+            query_positions,
+            sequence_lengths,
+            output,
+            block_stride,
+            output_stride,
+            BLOCK_TOPK,
+            COMPRESS_RATIO,
+            TOKEN_TOPK,
+            FINAL_TOPK,
+            OUTPUT_BLOCK_SIZE,
+        )
+    else:
+        token = (pid - num_index_rows).to(tl.int64)
+        slot = tl.load(cache_loc + token).to(tl.int64)
+        cols = tl.arange(0, KV_BLOCK_SIZE)
+        mask = cols < KV_WIDTH
+        k = tl.load(new_k + token * new_k_stride + cols, mask=mask)
+        v = tl.load(new_v + token * new_v_stride + cols, mask=mask)
+        tl.store(k_cache + slot * KV_WIDTH + cols, k, mask=mask)
+        tl.store(v_cache + slot * KV_WIDTH + cols, v, mask=mask)
 
 
 def triton_expand_qsa_block_indices(
@@ -327,6 +410,89 @@ def gather_qsa_compressed_keys(
         ROW=row,
         BLOCK_B=block_b,
         num_warps=4,
+    )
+    return output
+
+
+def _kv_rows(x: torch.Tensor, rows: int, width: int) -> Optional[int]:
+    """Row stride of ``x`` viewed as ``[rows, width]`` with contiguous rows, else None."""
+    if x.shape[0] != rows or x.numel() != rows * width:
+        return None
+    if x.ndim == 2:
+        return x.stride(0) if x.stride(1) == 1 else None
+    if x.ndim == 3:
+        if x.stride(2) == 1 and x.stride(1) == x.shape[2]:
+            return x.stride(0)
+    return None
+
+
+def triton_expand_qsa_block_indices_store_kv(
+    block_indices: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    compress_ratio: int,
+    token_topk: int,
+    new_k: torch.Tensor,
+    new_v: torch.Tensor,
+    cache_loc: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+) -> Optional[torch.Tensor]:
+    """``triton_expand_qsa_block_indices`` plus the new tokens' K/V cache store
+    (``k_cache[cache_loc] = new_k``, same for V) in the same launch.
+
+    Only a plain copy is fused: ``k_cache``/``v_cache`` must be contiguous
+    ``[slots, heads, dim]`` of the K/V dtype, and each K/V row contiguous.
+    Returns None, having launched nothing, when the operands do not qualify.
+    """
+    rows, block_topk = block_indices.shape
+    tokens = cache_loc.numel()
+    if (
+        k_cache.ndim != 3
+        or v_cache.shape != k_cache.shape
+        or not k_cache.is_contiguous()
+        or not v_cache.is_contiguous()
+        or new_k.dtype != k_cache.dtype
+        or new_v.dtype != v_cache.dtype
+        or cache_loc.ndim != 1
+        or not cache_loc.is_contiguous()
+        or not block_indices.is_contiguous()
+    ):
+        return None
+    width = k_cache.shape[1] * k_cache.shape[2]
+    new_k_stride = _kv_rows(new_k, tokens, width)
+    new_v_stride = _kv_rows(new_v, tokens, width)
+    if new_k_stride is None or new_v_stride is None:
+        return None
+    final_topk = token_topk + compress_ratio - 1
+    output = torch.empty(
+        (rows, final_topk), dtype=torch.int32, device=block_indices.device
+    )
+    if rows + tokens == 0:
+        return output
+    _expand_qsa_block_indices_store_kv_kernel[(rows + tokens,)](
+        block_indices,
+        query_positions,
+        sequence_lengths,
+        output,
+        new_k,
+        new_v,
+        cache_loc,
+        k_cache,
+        v_cache,
+        rows,
+        new_k_stride,
+        new_v_stride,
+        block_stride=block_topk,
+        output_stride=final_topk,
+        BLOCK_TOPK=block_topk,
+        COMPRESS_RATIO=compress_ratio,
+        TOKEN_TOPK=token_topk,
+        FINAL_TOPK=final_topk,
+        OUTPUT_BLOCK_SIZE=triton.next_power_of_2(final_topk),
+        KV_WIDTH=width,
+        KV_BLOCK_SIZE=triton.next_power_of_2(width),
+        num_warps=8,
     )
     return output
 
@@ -439,6 +605,7 @@ __all__ = [
     "gather_qsa_compressed_keys",
     "torch_expand_qsa_block_indices",
     "triton_expand_qsa_block_indices",
+    "triton_expand_qsa_block_indices_store_kv",
     "qsa_fast_topk",
     "qsa_sparse_attention",
     "qsa_sparse_attention_reference",

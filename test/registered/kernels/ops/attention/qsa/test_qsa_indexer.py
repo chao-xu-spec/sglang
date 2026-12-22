@@ -638,3 +638,91 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v", "-s"]))
+
+
+@pytest.mark.parametrize("num_axes", [1, 3])
+@pytest.mark.parametrize("out_dtype", [torch.bfloat16, torch.float8_e4m3fn])
+@pytest.mark.parametrize("tokens", [1, 4, 8, 32])
+def test_q_prep_with_folded_compress_matches_two_launches(num_axes, out_dtype, tokens):
+    """q-prep + compression in one launch == q-prep, then compression, with
+    groups mixing ring slots and slots the same launch stores (incl. a group
+    start), and two padding tokens sharing slot 0 with identical rows."""
+    if not torch.cuda.is_available():
+        return
+    if out_dtype == torch.float8_e4m3fn and torch.version.hip is not None:
+        pytest.skip(
+            "the ROCm JIT build binds no float8_e4m3fn tensors (stock q-prep too)"
+        )
+    from sglang.kernels.ops.attention.qsa_indexer import (
+        QsaIndexCompressPlan,
+        qsa_index_k_compress_store,
+        qsa_index_q_norm_rope_store,
+    )
+
+    torch.manual_seed(tokens * 10 + num_axes)
+    dev, dt, slots, cslots, positions_cap = "cuda", torch.bfloat16, 256, 128, 4096
+    qk = torch.randn(tokens, (NUM_Q_HEADS + 1) * HEAD_DIM, dtype=dt, device=dev)
+    base = torch.randint(0, positions_cap, (3, tokens + 5), device=dev)
+    positions = base[:num_axes, 2 : 2 + tokens]  # strided trailing slice
+    cache_loc = torch.randperm(slots - 1, device=dev)[:tokens] + 1
+    if tokens >= 4:
+        cache_loc[-2:] = 0
+        qk[-1] = qk[-2]
+        positions[:, -1] = positions[:, -2]
+    cos_sin = torch.randn(positions_cap, HEAD_DIM, dtype=torch.float32, device=dev)
+    axis_map = torch.randint(0, 3, (HEAD_DIM // 2,), dtype=torch.int32, device=dev)
+    q_weight = torch.randn(HEAD_DIM, dtype=dt, device=dev) * 0.1
+    k_weight = torch.randn(HEAD_DIM, dtype=dt, device=dev) * 0.1
+    ring = torch.randn(slots, HEAD_DIM, dtype=dt, device=dev)
+    rope = torch.randint(0, positions_cap, (slots, 3), device=dev)
+    compressed = torch.zeros(cslots, HEAD_DIM, dtype=out_dtype, device=dev)
+    # One group per token row, as in CUDA-graph decode: members from the ring
+    # and from this launch's tokens, the group start sometimes fresh.
+    groups = max(tokens, 2)
+    group_locs = torch.randint(1, slots, (groups, RATIO), dtype=torch.int32, device=dev)
+    for g in range(groups):
+        t = g % tokens
+        group_locs[g, (g % RATIO)] = cache_loc[t].to(torch.int32)
+        if g % 3 == 0:
+            group_locs[g, 0] = cache_loc[(t + 1) % tokens].to(torch.int32)
+    write_locs = torch.randperm(cslots, device=dev)[:groups].to(torch.int32)
+
+    def run(fold):
+        r, p, c = ring.clone(), rope.clone(), compressed.clone()
+        plan = QsaIndexCompressPlan(group_locs, k_weight, write_locs, c, RATIO, EPS)
+        q = qsa_index_q_norm_rope_store(
+            qk,
+            positions,
+            cos_sin,
+            axis_map,
+            q_weight,
+            cache_loc,
+            r,
+            p,
+            NUM_Q_HEADS,
+            HEAD_DIM,
+            EPS,
+            True,
+            q_heads_padded=16,
+            out_dtype=out_dtype,
+            compress=plan if fold else None,
+        )
+        if not fold:
+            qsa_index_k_compress_store(
+                r,
+                group_locs,
+                p,
+                cos_sin,
+                axis_map,
+                k_weight,
+                write_locs,
+                c,
+                RATIO,
+                HEAD_DIM,
+                EPS,
+                True,
+            )
+        return q, r, p, c
+
+    for actual, expected in zip(run(True), run(False)):
+        assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))

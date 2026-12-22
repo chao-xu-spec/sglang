@@ -15,6 +15,8 @@ import triton.language as tl
 from sglang.kernels.ops.memory.ptr_table import make_ptr_table
 from sglang.srt.utils.device import get_device_core_count
 
+_IS_HIP = torch.version.hip is not None
+
 
 def _require_entry_contiguous(
     tensor: torch.Tensor, entry_start_dim: int, fn_name: str, name: str = "dst"
@@ -272,6 +274,7 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     src_step_size,
     dst_req_size,
     BLOCK_SIZE: tl.constexpr,
+    SRC_IS_ROW: tl.constexpr = False,
 ):
     """
     Fused gather-scatter kernel with built-in masking.
@@ -298,7 +301,11 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     # Load destination index
     dst_idx = tl.load(dst_indices_raw_ptr + pid_req).to(tl.int64)
 
-    src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
+    # SRC_IS_ROW: request i reads scratch row i, and src_indices_raw_ptr is unused.
+    if SRC_IS_ROW:
+        src_idx = pid_req.to(tl.int64)
+    else:
+        src_idx = tl.load(src_indices_raw_ptr + pid_req).to(tl.int64)
 
     # Separate bounds checks also lower safely on the HGGC Triton backend.
     if dst_idx < 0 or dst_idx >= dst_req_size:
@@ -413,10 +420,26 @@ def fused_mamba_state_scatter_with_mask(
     dst_layer_stride = dst.stride(0)
     dst_req_stride = dst.stride(1)
 
-    # Ensure indices are int32 and contiguous
-    dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
-    step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
-    src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
+    src_is_row = False
+    if _IS_HIP and all(
+        _is_raw_index(t) for t in (dst_indices_raw, step_indices_raw, src_indices_raw)
+    ):
+        # ROCm: the kernel widens whatever integer type it loads, so the int32
+        # casts and the arange of scratch rows are not launched.
+        src_is_row = src_indices_raw is None
+        if src_is_row:
+            # unread with SRC_IS_ROW; the kernel only needs a valid pointer
+            src_indices_raw = step_indices_raw
+        elif src_indices_raw.shape != step_indices_raw.shape:
+            raise ValueError(
+                f"source indices length mismatch: {src_indices_raw.shape=} vs "
+                f"{step_indices_raw.shape=}"
+            )
+    else:
+        # Ensure indices are int32 and contiguous
+        dst_indices_raw = dst_indices_raw.to(torch.int32).contiguous()
+        step_indices_raw = step_indices_raw.to(torch.int32).contiguous()
+        src_indices_raw = _prepare_src_rows(src_indices_raw, step_indices_raw)
 
     _require_entry_contiguous(dst, 2, "fused_mamba_state_scatter_with_mask")
     _require_entry_contiguous(src, 3, "fused_mamba_state_scatter_with_mask", "src")
@@ -443,6 +466,7 @@ def fused_mamba_state_scatter_with_mask(
         src_step_size,
         dst_req_size,
         BLOCK_SIZE=BLOCK_SIZE,
+        SRC_IS_ROW=src_is_row,
     )
 
 

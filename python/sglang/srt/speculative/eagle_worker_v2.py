@@ -190,6 +190,7 @@ def _prefill_graph_max_tokens(graph_runner: Optional[BaseRunner]) -> int:
 class EagleDraftWorker(EagleDraftWorkerBase):
     # A class default: StandaloneDraftWorker skips this __init__.
     draft_lm_head_nvfp4: bool = False
+    draft_lm_head_fp8: bool = False
 
     # Always-present draft dispatch. init_attention_backends resolves it before
     # graph capture; the class default keeps __new__-based test harnesses on stock.
@@ -457,24 +458,33 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self._maybe_quantize_draft_lm_head()
 
     def _maybe_quantize_draft_lm_head(self):
-        """Give the draft a private NVFP4 lm_head on SM120 Qwen; the target verifies in BF16."""
+        """Give the draft a private NVFP4 (SM120 Qwen) or FP8 (gfx95) lm_head; the target verifies in BF16."""
+        from sglang.srt.speculative.draft_lm_head_fp8 import (
+            fp8_draft_lm_head_applies,
+            make_fp8_draft_lm_head,
+        )
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
             make_nvfp4_draft_lm_head,
             nvfp4_draft_lm_head_applies,
         )
 
         draft_model = self.draft_runner.model
-        if not nvfp4_draft_lm_head_applies(draft_model.lm_head):
-            return
-        draft_model.lm_head = make_nvfp4_draft_lm_head(
-            draft_model.lm_head,
-            memory_saver_adapter=self.draft_runner.memory_saver_adapter,
-        )
-        self.draft_lm_head_nvfp4 = True
+        if nvfp4_draft_lm_head_applies(draft_model.lm_head):
+            draft_model.lm_head = make_nvfp4_draft_lm_head(
+                draft_model.lm_head,
+                memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+            )
+            self.draft_lm_head_nvfp4 = True
+        elif fp8_draft_lm_head_applies(draft_model.lm_head):
+            draft_model.lm_head = make_fp8_draft_lm_head(
+                draft_model.lm_head,
+                memory_saver_adapter=self.draft_runner.memory_saver_adapter,
+            )
+            self.draft_lm_head_fp8 = True
 
     def refresh_weight_copies(self) -> None:
-        """Re-derive the draft's NVFP4 lm_head from the target's current head."""
-        if not self.draft_lm_head_nvfp4:
+        """Re-derive the draft's NVFP4 or FP8 lm_head from the target's current head."""
+        if not (self.draft_lm_head_nvfp4 or self.draft_lm_head_fp8):
             return
         from sglang.srt.speculative.draft_lm_head_nvfp4 import (
             refresh_draft_lm_head_from_target,
